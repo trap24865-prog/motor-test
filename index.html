@@ -1,0 +1,154 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mecanum-Test</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:480px;padding:16px;background:#edf2f6;color:#142b41;font:16px system-ui;-webkit-user-select:none;-webkit-touch-callout:none}
+header,nav,.row{display:flex;gap:8px;align-items:center}header{justify-content:space-between}h1{font-size:21px}button,input{font:600 16px system-ui;border:0;border-radius:12px;padding:13px 10px;min-height:48px;color:inherit;background:#dce6ee;touch-action:manipulation}
+nav button,.row button{flex:1}button:disabled{opacity:.45}.on,#link,#run{background:#006b68;color:white}
+section{background:white;border-radius:18px;padding:14px;margin:12px 0}p{font-size:14px;margin:6px 0 10px}
+#status{background:#142b41;color:white;font-weight:600;line-height:1.8;padding:15px;border-radius:14px;margin:10px 0 16px;font-size:15px}
+.row{margin:6px 0 12px}.row:last-child{margin-bottom:0}
+[data-dir]{touch-action:none;background:#d8f2ee;color:#005c56}.held{background:#005c56;color:white}
+#stop,#run{width:100%;font-size:18px}#stop{background:#bd2636;color:white;min-height:58px}
+footer{position:sticky;bottom:0;padding:8px 0 calc(8px + env(safe-area-inset-bottom));background:#edf2f6}
+input{width:90px;user-select:text}small{font-size:13px;color:#506276}
+</style>
+<header><h1>Mecanum-Test</h1><button id="link">BLE 接続</button></header>
+<div id="status" role="status">未接続</div>
+<nav><button id="hand" class="on">手動</button><button id="timer">タイマー</button></nav>
+<section><p>速度 ・ 2台共通</p><nav id="speeds"></nav></section>
+<section id="manual"><p>押している間だけ運転</p></section>
+<section id="timed" hidden><div id="choices"></div>
+<label>共通時間　<input id="seconds" type="number" inputmode="numeric" min="1" max="99" value="5"> 秒</label>
+<p>1〜99秒 ・ 方向を選んで開始</p><button id="run">タイマー開始</button></section>
+<footer><button id="stop">■　全モーター停止</button></footer>
+<small>画面を開いたまま使用してください。表示はESP32の指令値です。</small>
+<script>
+'use strict'
+const $=id=>document.getElementById(id),uuid=n=>'6e40000'+n+'-b5a3-f393-e0a9-e50e24dcca9e'
+const labels=['逆転','停止','正転'],choice=[1,0],holds=new Map(),now=()=>performance.now()
+let heartbeat=false,session=null,mode='',stage=1,timed=false,until=0,beat=0
+function btn(parent,name,action){
+ const b=document.createElement('button');b.textContent=name;b.onclick=action;parent.append(b);return b
+}
+function row(parent,name){
+ const title=document.createElement('b');title.textContent=name;parent.append(title)
+ const r=document.createElement('div');r.className='row';parent.append(r);return r
+}
+function draw(){
+ const lock=!['I','M'].includes(mode)||until>0
+ document.querySelectorAll('section button,input').forEach(b=>b.disabled=lock)
+ $('run').disabled=lock||mode!=='I'||!choice.some(Boolean)||!/^([1-9]|[1-9][0-9])$/.test($('seconds').value)
+ $('stop').textContent=mode==='F'?'全停止・ロック解除':'■　全モーター停止'
+ $('link').textContent=session?'切断':'BLE 接続'
+ for(const b of $('speeds').children)b.classList.toggle('on',+b.value===stage)
+ document.querySelectorAll('[data-choice]').forEach(b=>b.classList.toggle('on',choice[b.dataset.choice]===+b.value))
+}
+function clearHeld(){heartbeat=false;holds.clear();document.querySelectorAll('.held').forEach(b=>b.classList.remove('held'));until=0}
+function closeLink(msg){
+ const s=session;session=null;mode='';stage=1;clearHeld();draw();$('status').textContent=msg
+ try{s?.device?.gatt.disconnect()}catch{}
+}
+async function send(cmd){
+ const s=session;if(!s?.rx)return
+ if(cmd==='X')s.queue=[]
+ if(s.queue.length>=4)return closeLink('送信遅延・切断')
+ s.queue.push(cmd)
+ if(s.busy)return
+ s.busy=true
+ try{
+  while(session===s&&s.queue.length){
+   s.sent=now()
+   const data=new TextEncoder().encode(s.queue.shift())
+   if(s.rx.writeValueWithResponse)await s.rx.writeValueWithResponse(data)
+   else await s.rx.writeValue(data)
+  }
+ }catch{if(session===s)closeLink('送信エラー・切断')}
+ finally{s.busy=false}
+}
+function stop(){clearHeld();send('X');draw()}
+$('stop').onclick=stop
+$('link').onclick=async()=>{
+ if(session){stop();closeLink('切断しました');return}
+ if(!navigator.bluetooth)return $('status').textContent='BluefyでHTTPSのページを開いてください'
+ const s=session={queue:[],busy:false};draw();$('status').textContent='Mecanum-Test を選択'
+ try{
+  const device=await navigator.bluetooth.requestDevice({filters:[{services:[uuid(1)]}],optionalServices:[uuid(1)]})
+  if(session!==s)return
+  s.device=device
+  device.addEventListener('gattserverdisconnected',()=>{if(session===s)closeLink('BLE 切断')})
+  $('status').textContent='接続中…'
+  const server=await device.gatt.connect()
+  if(session!==s){server.disconnect();return}
+  const svc=await server.getPrimaryService(uuid(1))
+  s.rx=await svc.getCharacteristic(uuid(2))
+  const tx=await svc.getCharacteristic(uuid(3))
+  tx.addEventListener('characteristicvaluechanged',e=>{
+   if(session!==s)return
+   const v=new TextDecoder().decode(e.target.value).trim()
+   if(!/^R,[IMTF],[123],(-1|0|1),(-1|0|1),[0-9]{1,2}$/.test(v))return closeLink('通知形式エラー')
+   const [,m,n,a,b,t]=v.split(',')
+   s.deadline=now()+850;mode=m;stage=+n
+   if(m==='F')clearHeld()
+   if(m==='T')until=0;else if(m==='I'&&now()>until){until=0;heartbeat=false}
+   $('status').textContent=m==='F'?'安全停止 ・ 原因を確認してロック解除':
+    '接続中　M1 '+labels[+a+1]+'　M2 '+labels[+b+1]+'　'+[30,60,100][stage-1]+'%'+(m==='T'?'　残り '+t+' 秒':'')
+   draw()
+  })
+  await tx.startNotifications()
+  if(!s.deadline)s.deadline=now()+2500
+ }catch(e){if(session===s)closeLink('接続できません ・ '+e.message)}
+}
+function manual(){
+ const d=[0,0]
+ for(const h of holds.values())for(let i=0;i<2;i++)if(h.mask&(1<<i))d[i]=h.dir
+ send('M,'+d.join(','))
+}
+function release(id){
+ const h=holds.get(id);if(!h)return
+ holds.delete(id);h.b.classList.remove('held');manual()
+}
+for(const n of [1,2,3])btn($('speeds'),[30,60,100][n-1]+'%',()=>send('S,'+n)).value=n
+for(const mask of [1,2,3]){
+ const name=mask===3?'2台同時':'モーター '+mask,r=row($('manual'),name)
+ const c=mask<3?row($('choices'),name):null
+ for(const dir of [1,0,-1]){
+  const b=btn(r,labels[dir+1],null)
+  if(c){const x=btn(c,labels[dir+1],()=>{choice[mask-1]=dir;draw()});x.dataset.choice=mask-1;x.value=dir}
+  if(!dir){
+   b.onclick=()=>{for(const [id,h] of holds){h.mask&=~mask;if(!h.mask){holds.delete(id);h.b.classList.remove('held')}}manual()}
+   continue
+  }
+  b.dataset.dir=dir
+  b.onpointerdown=e=>{
+   if(e.button!==0||b.disabled||timed||[...holds.values()].some(h=>h.mask&mask))return
+   e.preventDefault();b.setPointerCapture(e.pointerId)
+   holds.set(e.pointerId,{dir,mask,b});b.classList.add('held');manual()
+  }
+  b.onpointermove=e=>{if(document.elementFromPoint(e.clientX,e.clientY)!==b)release(e.pointerId)}
+  b.onlostpointercapture=e=>release(e.pointerId)
+ }
+}
+for(const type of ['pointerup','pointercancel'])window.addEventListener(type,e=>release(e.pointerId),true)
+for(const id of ['hand','timer'])$(id).onclick=()=>{
+ if(timed===(id==='timer'))return
+ if(mode&&mode!=='F')stop()
+ timed=!timed;$('manual').hidden=timed;$('timed').hidden=!timed
+ $('hand').classList.toggle('on',!timed);$('timer').classList.toggle('on',timed);draw()
+}
+$('seconds').oninput=draw
+$('run').onclick=()=>{
+ if($('run').disabled||!timed)return
+ heartbeat=true;until=now()+700;beat=now();send('T,'+choice.join(',')+','+$('seconds').value);draw()
+}
+setInterval(()=>{
+ const s=session;if(!s)return
+ if(now()>s.deadline||(s.busy&&now()-s.sent>350))return closeLink('通信タイムアウト・切断')
+ if(holds.size)manual()
+ if(heartbeat&&now()-beat>=190){send('K');beat=now()}
+},100)
+function leave(){if(session?.rx){stop();closeLink('画面を離れたため切断')}}
+window.addEventListener('pagehide',leave)
+window.addEventListener('blur',leave)
+document.addEventListener('visibilitychange',()=>{if(document.hidden)leave()})
+draw()
+</script></html>
